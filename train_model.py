@@ -1,214 +1,224 @@
+# ============================================================
+# SafeFall AI - Model Training Pipeline
+# ============================================================
+
+print("=" * 70)
+print("SafeFall AI - TRAIN MODEL")
+print("=" * 70)
+
 import os
-import sys
-import subprocess
+import glob
+import re
+import math
+import shutil
 import urllib.request
-import warnings
-
-warnings.filterwarnings("ignore")
-
-print("=" * 70)
-print("SafeFall AI - Model Training")
-print("=" * 70)
-
-
-# ============================================================
-# 1. CHECK REQUIRED PACKAGES
-# ============================================================
-
-print("\n[1/7] Checking required packages...")
-
-required_packages = {
-    "cv2": "opencv-python-headless",
-    "numpy": "numpy",
-    "pandas": "pandas",
-    "sklearn": "scikit-learn",
-    "joblib": "joblib",
-    "mediapipe": "mediapipe"
-}
-
-missing = []
-
-for module, package in required_packages.items():
-
-    try:
-        __import__(module)
-        print(f"[OK] {package}")
-
-    except ImportError:
-        print(f"[!] Missing: {package}")
-        missing.append(package)
-
-
-if missing:
-
-    print("\n[*] Installing missing packages...")
-
-    subprocess.check_call([
-        sys.executable,
-        "-m",
-        "pip",
-        "install",
-        "-q"
-    ] + missing)
-
-    print("[OK] Missing packages installed.")
-
-
-# ============================================================
-# IMPORTS
-# ============================================================
+import subprocess
+import tempfile
 
 import cv2
+import joblib
 import numpy as np
 import pandas as pd
-import joblib
+
 import mediapipe as mp
-
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import (
-    accuracy_score,
-    classification_report,
-    confusion_matrix
-)
-
-
-# MediaPipe Tasks API
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
-
-print("\n[OK] All required packages are available.")
-print("[OK] MediaPipe version:", mp.__version__)
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import GroupShuffleSplit
+from sklearn.metrics import accuracy_score, classification_report
 
 
 # ============================================================
-# 2. DATASET CONFIGURATION
+# CONFIGURATION
 # ============================================================
 
-print("\n[2/7] Checking training dataset...")
+DATASET_SLUG = "tuyenldvn/falldataset-imvia"
 
-DATASET_PATH = "/content/fall_detection_dataset"
-
-FALL_PATH = os.path.join(
-    DATASET_PATH,
-    "FALL"
+PROJECT_ROOT = os.path.dirname(
+    os.path.abspath(__file__)
 )
 
-NOT_FALL_PATH = os.path.join(
-    DATASET_PATH,
-    "NOT_FALL"
+MODEL_DIR = os.path.join(
+    PROJECT_ROOT,
+    "model"
 )
 
-MODEL_DIRECTORY = "/content/model"
-
-MODEL_OUTPUT = os.path.join(
-    MODEL_DIRECTORY,
+MODEL_PATH = os.path.join(
+    MODEL_DIR,
     "safe_fall_model.pkl"
 )
 
-
-if not os.path.exists(DATASET_PATH):
-
-    raise FileNotFoundError(
-        "\nSafeFall training dataset was not found:\n"
-        f"{DATASET_PATH}\n\n"
-        "Run Code 2 first."
-    )
-
-
-if not os.path.exists(FALL_PATH):
-
-    raise FileNotFoundError(
-        "\nFALL folder was not found:\n"
-        f"{FALL_PATH}\n\n"
-        "Run Code 2 first."
-    )
-
-
-if not os.path.exists(NOT_FALL_PATH):
-
-    raise FileNotFoundError(
-        "\nNOT_FALL folder was not found:\n"
-        f"{NOT_FALL_PATH}\n\n"
-        "Run Code 2 first."
-    )
-
-
-os.makedirs(
-    MODEL_DIRECTORY,
-    exist_ok=True
+FEATURE_CSV = os.path.join(
+    PROJECT_ROOT,
+    "training_features.csv"
 )
 
-
-fall_images = []
-not_fall_images = []
-
-
-for root, dirs, files in os.walk(FALL_PATH):
-
-    for file in files:
-
-        if file.lower().endswith(
-            (".jpg", ".jpeg", ".png", ".bmp")
-        ):
-
-            fall_images.append(
-                os.path.join(root, file)
-            )
-
-
-for root, dirs, files in os.walk(NOT_FALL_PATH):
-
-    for file in files:
-
-        if file.lower().endswith(
-            (".jpg", ".jpeg", ".png", ".bmp")
-        ):
-
-            not_fall_images.append(
-                os.path.join(root, file)
-            )
-
-
-print("[OK] FALL images:", len(fall_images))
-print("[OK] NOT_FALL images:", len(not_fall_images))
-
-
-if len(fall_images) == 0:
-
-    raise RuntimeError(
-        "No FALL images were found."
-    )
-
-
-if len(not_fall_images) == 0:
-
-    raise RuntimeError(
-        "No NOT_FALL images were found."
-    )
-
-
-# ============================================================
-# 3. DOWNLOAD POSE LANDMARKER MODEL
-# ============================================================
-
-print("\n[3/7] Preparing MediaPipe Pose Landmarker...")
-
-POSE_MODEL_PATH = "/content/pose_landmarker_full.task"
+POSE_MODEL_PATH = os.path.join(
+    PROJECT_ROOT,
+    "pose_landmarker_full.task"
+)
 
 POSE_MODEL_URL = (
-    "https://storage.googleapis.com/mediapipe-models/"
-    "pose_landmarker/pose_landmarker_full/"
+    "https://storage.googleapis.com/"
+    "mediapipe-models/"
+    "pose_landmarker/"
+    "pose_landmarker_full/"
     "float16/1/"
     "pose_landmarker_full.task"
 )
 
 
-if not os.path.exists(POSE_MODEL_PATH):
+TRAINING_FOLDERS = [
+    "Coffee_room_01",
+    "Coffee_room_02",
+    "Home_01",
+    "Home_02"
+]
 
-    print("[*] Pose model not found.")
-    print("[*] Downloading Pose Landmarker model...")
+
+# ============================================================
+# DATASET DOWNLOAD
+# ============================================================
+
+def download_dataset():
+
+    print()
+    print("=" * 70)
+    print("[1/7] DOWNLOADING KAGGLE DATASET")
+    print("=" * 70)
+
+    try:
+
+        import kagglehub
+
+    except ImportError:
+
+        raise RuntimeError(
+            "\nKaggleHub is not installed.\n"
+            "Install it with:\n"
+            "pip install kagglehub"
+        )
+
+    print()
+    print("Dataset:")
+    print(DATASET_SLUG)
+
+    print()
+    print("Kaggle credentials are read from your environment.")
+    print("The API key is NOT stored in this project.")
+
+    try:
+
+        dataset_path = kagglehub.dataset_download(
+            DATASET_SLUG
+        )
+
+    except Exception as e:
+
+        raise RuntimeError(
+            "\nCould not download the Kaggle dataset.\n\n"
+            "Make sure your Kaggle API credentials are configured "
+            "in your environment.\n\n"
+            f"Original error:\n{e}"
+        )
+
+    print()
+    print("[OK] Dataset downloaded.")
+    print("Location:")
+    print(dataset_path)
+
+    return dataset_path
+
+
+# ============================================================
+# FIND DATASET ROOT
+# ============================================================
+
+def find_dataset_root(download_path):
+
+    print()
+    print("=" * 70)
+    print("[2/7] LOCATING DATASET")
+    print("=" * 70)
+
+    # First check whether the expected folders are directly here.
+
+    direct_matches = 0
+
+    for folder in TRAINING_FOLDERS:
+
+        if os.path.isdir(
+            os.path.join(
+                download_path,
+                folder
+            )
+        ):
+
+            direct_matches += 1
+
+    if direct_matches > 0:
+
+        print(
+            "[OK] Dataset root found:",
+            download_path
+        )
+
+        return download_path
+
+    # Otherwise search recursively.
+
+    for root, dirs, files in os.walk(download_path):
+
+        matches = 0
+
+        for folder in TRAINING_FOLDERS:
+
+            if folder in dirs:
+
+                matches += 1
+
+        if matches >= 2:
+
+            print(
+                "[OK] Dataset root found:",
+                root
+            )
+
+            return root
+
+    raise FileNotFoundError(
+        "\nCould not locate the Le2i dataset folders.\n"
+        "Expected folders:\n"
+        + "\n".join(
+            "  - " + folder
+            for folder in TRAINING_FOLDERS
+        )
+    )
+
+
+# ============================================================
+# DOWNLOAD MEDIAPIPE MODEL
+# ============================================================
+
+def prepare_pose_model():
+
+    print()
+    print("=" * 70)
+    print("[3/7] PREPARING MEDIAPIPE POSE MODEL")
+    print("=" * 70)
+
+    if os.path.exists(POSE_MODEL_PATH):
+
+        print(
+            "[OK] Pose Landmarker already exists."
+        )
+
+        return
+
+    print(
+        "[*] Downloading Pose Landmarker..."
+    )
 
     try:
 
@@ -217,61 +227,171 @@ if not os.path.exists(POSE_MODEL_PATH):
             POSE_MODEL_PATH
         )
 
-        print(
-            "[OK] Pose Landmarker model downloaded."
-        )
-
     except Exception as e:
 
         raise RuntimeError(
-            "\nCould not download the Pose Landmarker model.\n"
+            "\nCould not download MediaPipe Pose Landmarker.\n"
             f"Error: {e}"
         )
 
-else:
-
     print(
-        "[OK] Pose Landmarker model already exists."
+        "[OK] Pose Landmarker downloaded."
     )
 
 
 # ============================================================
-# CREATE MEDIAPIPE LANDMARKER
+# INITIALIZE MEDIAPIPE
 # ============================================================
 
-base_options = python.BaseOptions(
-    model_asset_path=POSE_MODEL_PATH
-)
+def create_pose_detector():
 
-options = vision.PoseLandmarkerOptions(
-    base_options=base_options,
-    running_mode=vision.RunningMode.IMAGE,
-    num_poses=1,
-    min_pose_detection_confidence=0.5,
-    min_pose_presence_confidence=0.5,
-    min_tracking_confidence=0.5
-)
+    try:
 
-pose_landmarker = vision.PoseLandmarker.create_from_options(
-    options
-)
+        base_options = python.BaseOptions(
+            model_asset_path=POSE_MODEL_PATH
+        )
 
-print(
-    "[OK] MediaPipe Pose Landmarker initialized."
-)
+        options = vision.PoseLandmarkerOptions(
+            base_options=base_options,
+            running_mode=vision.RunningMode.VIDEO,
+            num_poses=1,
+            min_pose_detection_confidence=0.5,
+            min_pose_presence_confidence=0.5,
+            min_tracking_confidence=0.5
+        )
+
+        detector = (
+            vision.PoseLandmarker
+            .create_from_options(options)
+        )
+
+        print(
+            "[OK] MediaPipe Pose Landmarker initialized."
+        )
+
+        return detector
+
+    except Exception as e:
+
+        raise RuntimeError(
+            "\nCould not initialize MediaPipe.\n"
+            f"Error: {e}"
+        )
 
 
 # ============================================================
-# 4. FEATURE EXTRACTION
+# ANNOTATION SEARCH
 # ============================================================
 
-print("\n[4/7] Extracting pose features...")
+def find_annotation(video_path, dataset_root):
+
+    video_name = os.path.splitext(
+        os.path.basename(video_path)
+    )[0]
+
+    search_root = os.path.dirname(
+        video_path
+    )
+
+    # Search near the video first.
+
+    candidates = glob.glob(
+        os.path.join(
+            search_root,
+            "**",
+            video_name + ".txt"
+        ),
+        recursive=True
+    )
+
+    if candidates:
+
+        return sorted(candidates)[0]
+
+    # Search entire dataset.
+
+    candidates = glob.glob(
+        os.path.join(
+            dataset_root,
+            "**",
+            video_name + ".txt"
+        ),
+        recursive=True
+    )
+
+    if candidates:
+
+        return sorted(candidates)[0]
+
+    return None
 
 
-def calculate_features(landmarks):
-    """
-    Extracts 8 pose/biomechanical features.
-    """
+# ============================================================
+# READ ANNOTATION
+# ============================================================
+
+def read_annotation(annotation_path):
+
+    try:
+
+        with open(
+            annotation_path,
+            "r",
+            errors="ignore"
+        ) as file:
+
+            lines = [
+                line.strip()
+                for line in file
+                if line.strip()
+            ]
+
+    except Exception:
+
+        return None, None
+
+    numbers = []
+
+    for index, line in enumerate(lines):
+
+        if re.fullmatch(
+            r"\d+",
+            line
+        ):
+
+            numbers.append(
+                (
+                    index,
+                    int(line)
+                )
+            )
+
+    if len(numbers) < 2:
+
+        return None, None
+
+    # Normal Le2i annotation.
+
+    if numbers[0][0] == 0:
+
+        return (
+            numbers[0][1],
+            numbers[1][1]
+        )
+
+    # Fallback.
+
+    return (
+        numbers[-2][1],
+        numbers[-1][1]
+    )
+
+
+# ============================================================
+# FEATURE EXTRACTION
+# ============================================================
+
+def calculate_features(landmarks, previous_landmarks=None):
 
     if landmarks is None:
         return None
@@ -279,95 +399,86 @@ def calculate_features(landmarks):
     if len(landmarks) < 25:
         return None
 
+    LEFT_SHOULDER = 11
+    RIGHT_SHOULDER = 12
+    LEFT_HIP = 23
+    RIGHT_HIP = 24
 
-    # --------------------------------------------------------
-    # MediaPipe landmark indices
-    # --------------------------------------------------------
+    ls = landmarks[LEFT_SHOULDER]
+    rs = landmarks[RIGHT_SHOULDER]
+    lh = landmarks[LEFT_HIP]
+    rh = landmarks[RIGHT_HIP]
 
-    left_shoulder = landmarks[11]
-    right_shoulder = landmarks[12]
+    visibility = [
+        getattr(ls, "visibility", 1.0),
+        getattr(rs, "visibility", 1.0),
+        getattr(lh, "visibility", 1.0),
+        getattr(rh, "visibility", 1.0)
+    ]
 
-    left_hip = landmarks[23]
-    right_hip = landmarks[24]
-
+    if min(visibility) < 0.3:
+        return None
 
     # --------------------------------------------------------
     # Shoulder center
     # --------------------------------------------------------
 
     shoulder_x = (
-        left_shoulder.x +
-        right_shoulder.x
+        ls.x + rs.x
     ) / 2.0
 
     shoulder_y = (
-        left_shoulder.y +
-        right_shoulder.y
+        ls.y + rs.y
     ) / 2.0
-
 
     # --------------------------------------------------------
     # Hip center
     # --------------------------------------------------------
 
     hip_x = (
-        left_hip.x +
-        right_hip.x
+        lh.x + rh.x
     ) / 2.0
 
     hip_y = (
-        left_hip.y +
-        right_hip.y
+        lh.y + rh.y
     ) / 2.0
 
-
     # --------------------------------------------------------
-    # Visible landmarks
+    # Bounding box
     # --------------------------------------------------------
 
-    visible = []
+    visible_points = []
 
     for landmark in landmarks:
 
-        visibility = getattr(
+        if getattr(
             landmark,
             "visibility",
             1.0
-        )
+        ) > 0.3:
 
-        if visibility > 0.3:
-
-            visible.append(
+            visible_points.append(
                 landmark
             )
 
-
-    if len(visible) < 4:
-
+    if len(visible_points) < 4:
         return None
-
 
     x_values = [
         landmark.x
-        for landmark in visible
+        for landmark in visible_points
     ]
 
     y_values = [
         landmark.y
-        for landmark in visible
+        for landmark in visible_points
     ]
-
 
     min_x = min(x_values)
     max_x = max(x_values)
 
     min_y = min(y_values)
     max_y = max(y_values)
-
-
-    # --------------------------------------------------------
-    # Bounding box
-    # --------------------------------------------------------
 
     bbox_w = max(
         0.01,
@@ -379,36 +490,28 @@ def calculate_features(landmarks):
         max_y - min_y
     )
 
-
     # --------------------------------------------------------
-    # Feature 1
-    # Aspect ratio
+    # Feature 1: Aspect ratio
     # --------------------------------------------------------
 
     aspect_ratio = (
-        bbox_w /
-        bbox_h
+        bbox_w / bbox_h
     )
 
-
     # --------------------------------------------------------
-    # Torso vector
+    # Shoulder -> Hip vector
     # --------------------------------------------------------
 
     dx = (
-        shoulder_x -
-        hip_x
+        shoulder_x - hip_x
     )
 
     dy = (
-        shoulder_y -
-        hip_y
+        shoulder_y - hip_y
     )
 
-
     # --------------------------------------------------------
-    # Feature 2
-    # Torso tilt
+    # Feature 2: Torso tilt
     # --------------------------------------------------------
 
     if abs(dx) < 1e-6:
@@ -417,13 +520,12 @@ def calculate_features(landmarks):
 
     else:
 
-        tilt_angle = np.degrees(
-            np.arctan2(
+        tilt_angle = math.degrees(
+            math.atan2(
                 abs(dy),
                 abs(dx)
             )
         )
-
 
     tilt_angle = float(
         np.clip(
@@ -433,10 +535,8 @@ def calculate_features(landmarks):
         )
     )
 
-
     # --------------------------------------------------------
-    # Feature 3
-    # Hip vertical position
+    # Feature 3: Hip Y
     # --------------------------------------------------------
 
     hip_y_norm = float(
@@ -447,13 +547,11 @@ def calculate_features(landmarks):
         )
     )
 
-
     # --------------------------------------------------------
-    # Feature 4
-    # Torso ratio
+    # Feature 4: Torso ratio
     # --------------------------------------------------------
 
-    torso_length = np.sqrt(
+    torso_length = math.sqrt(
         dx ** 2 +
         dy ** 2
     )
@@ -463,375 +561,742 @@ def calculate_features(landmarks):
         bbox_h
     )
 
-
     # --------------------------------------------------------
-    # Features 5 and 6
-    # Bounding box
+    # Temporal features
     # --------------------------------------------------------
 
-    return [
-        float(aspect_ratio),
-        float(tilt_angle),
-        float(hip_y_norm),
-        float(torso_ratio),
-        float(bbox_w),
-        float(bbox_h),
-        float(dx),
-        float(dy)
-    ]
+    v_hip_y = 0.0
+    v_tilt = 0.0
 
+    if previous_landmarks is not None:
 
-# ============================================================
-# IMAGE PROCESSING
-# ============================================================
+        if len(previous_landmarks) >= 25:
 
-def process_image(image_path):
+            prev_ls = previous_landmarks[11]
+            prev_rs = previous_landmarks[12]
+            prev_lh = previous_landmarks[23]
+            prev_rh = previous_landmarks[24]
 
-    image = cv2.imread(
-        image_path
-    )
+            prev_hip_y = (
+                prev_lh.y +
+                prev_rh.y
+            ) / 2.0
 
-    if image is None:
+            # Feature 7:
+            # Hip vertical velocity
 
-        return None
+            v_hip_y = (
+                hip_y_norm -
+                prev_hip_y
+            )
 
+            prev_shoulder_x = (
+                prev_ls.x +
+                prev_rs.x
+            ) / 2.0
 
-    rgb = cv2.cvtColor(
-        image,
-        cv2.COLOR_BGR2RGB
-    )
+            prev_shoulder_y = (
+                prev_ls.y +
+                prev_rs.y
+            ) / 2.0
 
+            prev_hip_x = (
+                prev_lh.x +
+                prev_rh.x
+            ) / 2.0
 
-    mp_image = mp.Image(
-        image_format=mp.ImageFormat.SRGB,
-        data=rgb
-    )
+            prev_hip_y_center = (
+                prev_lh.y +
+                prev_rh.y
+            ) / 2.0
 
+            prev_dx = (
+                prev_shoulder_x -
+                prev_hip_x
+            )
 
-    try:
+            prev_dy = (
+                prev_shoulder_y -
+                prev_hip_y_center
+            )
 
-        result = pose_landmarker.detect(
-            mp_image
+            if abs(prev_dx) < 1e-6:
+
+                prev_tilt = 90.0
+
+            else:
+
+                prev_tilt = math.degrees(
+                    math.atan2(
+                        abs(prev_dy),
+                        abs(prev_dx)
+                    )
+                )
+
+            prev_tilt = float(
+                np.clip(
+                    prev_tilt,
+                    0.0,
+                    90.0
+                )
+            )
+
+            # Feature 8:
+            # Torso tilt velocity
+
+            v_tilt = (
+                tilt_angle -
+                prev_tilt
+            )
+
+    return {
+        "aspect_ratio": float(
+            aspect_ratio
+        ),
+
+        "tilt_angle": float(
+            tilt_angle
+        ),
+
+        "hip_y": float(
+            hip_y_norm
+        ),
+
+        "torso_ratio": float(
+            torso_ratio
+        ),
+
+        "bbox_w": float(
+            bbox_w
+        ),
+
+        "bbox_h": float(
+            bbox_h
+        ),
+
+        "v_hip_y": float(
+            v_hip_y
+        ),
+
+        "v_tilt": float(
+            v_tilt
         )
-
-    except Exception:
-
-        return None
-
-
-    if not result.pose_landmarks:
-
-        return None
-
-
-    landmarks = result.pose_landmarks[0]
-
-
-    return calculate_features(
-        landmarks
-    )
+    }
 
 
 # ============================================================
-# EXTRACT DATASET
+# PROCESS ONE VIDEO
 # ============================================================
 
-features = []
-labels = []
+def process_video(
+    video_path,
+    annotation_path,
+    detector
+):
 
-
-total_images = (
-    len(fall_images) +
-    len(not_fall_images)
-)
-
-processed = 0
-detected = 0
-
-
-all_images = []
-
-
-for path in fall_images:
-
-    all_images.append(
-        (path, 1)
+    fall_start, fall_end = read_annotation(
+        annotation_path
     )
 
+    if fall_start is None:
 
-for path in not_fall_images:
+        return []
 
-    all_images.append(
-        (path, 0)
+    cap = cv2.VideoCapture(
+        video_path
     )
 
-
-for image_path, label in all_images:
-
-    processed += 1
-
-    if processed % 500 == 0:
+    if not cap.isOpened():
 
         print(
-            f"Processed {processed}/{total_images} "
-            f"| poses detected: {detected}"
+            "[WARNING] Could not open:",
+            video_path
         )
 
+        return []
 
-    pose_features = process_image(
-        image_path
+    fps = cap.get(
+        cv2.CAP_PROP_FPS
     )
 
+    if fps <= 0:
+        fps = 30.0
 
-    if pose_features is None:
+    features = []
 
-        continue
+    previous_landmarks = None
+
+    frame_number = 0
+
+    while True:
+
+        ret, frame = cap.read()
+
+        if not ret:
+            break
+
+        frame_number += 1
+
+        rgb_frame = cv2.cvtColor(
+            frame,
+            cv2.COLOR_BGR2RGB
+        )
+
+        mp_image = mp.Image(
+            image_format=mp.ImageFormat.SRGB,
+            data=rgb_frame
+        )
+
+        timestamp_ms = int(
+            ((frame_number - 1) / fps)
+            * 1000
+        )
+
+        try:
+
+            result = detector.detect_for_video(
+                mp_image,
+                timestamp_ms
+            )
+
+        except Exception:
+
+            previous_landmarks = None
+
+            continue
+
+        if (
+            result.pose_landmarks is None
+            or
+            len(result.pose_landmarks) == 0
+        ):
+
+            previous_landmarks = None
+
+            continue
+
+        landmarks = result.pose_landmarks[0]
+
+        pose_features = calculate_features(
+            landmarks,
+            previous_landmarks
+        )
+
+        if pose_features is None:
+
+            previous_landmarks = landmarks
+
+            continue
+
+        # ----------------------------------------------------
+        # Label frame
+        # ----------------------------------------------------
+
+        if fall_start == 0 and fall_end == 0:
+
+            label = 0
+
+        elif (
+            frame_number >= fall_start
+            and
+            frame_number <= fall_end
+        ):
+
+            label = 1
+
+        else:
+
+            label = 0
+
+        pose_features["label"] = label
+
+        pose_features["video"] = os.path.basename(
+            video_path
+        )
+
+        pose_features["video_path"] = os.path.relpath(
+            video_path
+        )
+
+        features.append(
+            pose_features
+        )
+
+        previous_landmarks = landmarks
+
+    cap.release()
+
+    return features
 
 
-    features.append(
-        pose_features
+# ============================================================
+# MAIN TRAINING PIPELINE
+# ============================================================
+
+def main():
+
+    # --------------------------------------------------------
+    # 1. Download dataset
+    # --------------------------------------------------------
+
+    downloaded_path = download_dataset()
+
+    dataset_root = find_dataset_root(
+        downloaded_path
     )
 
-    labels.append(
-        label
+    # --------------------------------------------------------
+    # 2. Prepare MediaPipe
+    # --------------------------------------------------------
+
+    prepare_pose_model()
+
+    detector = create_pose_detector()
+
+    # --------------------------------------------------------
+    # 3. Find videos
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print("[4/7] FINDING TRAINING VIDEOS")
+    print("=" * 70)
+
+    videos = []
+
+    for folder in TRAINING_FOLDERS:
+
+        folder_path = os.path.join(
+            dataset_root,
+            folder
+        )
+
+        if not os.path.isdir(folder_path):
+
+            print(
+                "[WARNING] Missing:",
+                folder
+            )
+
+            continue
+
+        found = glob.glob(
+            os.path.join(
+                folder_path,
+                "**",
+                "*.avi"
+            ),
+            recursive=True
+        )
+
+        videos.extend(found)
+
+    videos = sorted(
+        videos
     )
 
-    detected += 1
-
-
-print()
-print(
-    "[OK] Images processed:",
-    processed
-)
-
-print(
-    "[OK] Valid pose samples:",
-    detected
-)
-
-
-if len(features) < 20:
-
-    raise RuntimeError(
-        "\nToo few valid pose samples were detected.\n"
-        "MediaPipe may not be detecting people in the images."
+    print()
+    print(
+        "[OK] Videos found:",
+        len(videos)
     )
 
+    if len(videos) == 0:
 
-# ============================================================
-# CREATE DATAFRAME
-# ============================================================
+        detector.close()
 
-feature_names = [
-    "aspect_ratio",
-    "tilt_angle",
-    "hip_y",
-    "torso_ratio",
-    "bbox_w",
-    "bbox_h",
-    "torso_dx",
-    "torso_dy"
-]
+        raise RuntimeError(
+            "No AVI videos found."
+        )
 
+    # --------------------------------------------------------
+    # 4. Extract features
+    # --------------------------------------------------------
 
-X = pd.DataFrame(
-    features,
-    columns=feature_names
-)
+    print()
+    print("=" * 70)
+    print("[5/7] EXTRACTING POSE FEATURES")
+    print("=" * 70)
 
-y = np.array(
-    labels
-)
+    all_rows = []
 
+    successful_videos = 0
+    failed_videos = 0
 
-print()
-print(
-    "[OK] Feature matrix:",
-    X.shape
-)
+    for index, video_path in enumerate(
+        videos,
+        1
+    ):
 
-print(
-    "[OK] FALL samples:",
-    int(np.sum(y == 1))
-)
+        print()
+        print(
+            f"[{index}/{len(videos)}]",
+            os.path.basename(video_path)
+        )
 
-print(
-    "[OK] NOT_FALL samples:",
-    int(np.sum(y == 0))
-)
+        annotation_path = find_annotation(
+            video_path,
+            dataset_root
+        )
 
+        if annotation_path is None:
 
-# ============================================================
-# 5. TRAIN / TEST SPLIT
-# ============================================================
+            print(
+                "  -> Annotation not found"
+            )
 
-print("\n[5/7] Splitting dataset...")
+            failed_videos += 1
 
+            continue
 
-X_train, X_test, y_train, y_test = train_test_split(
-    X,
-    y,
-    test_size=0.20,
-    random_state=42,
-    stratify=y
-)
+        rows = process_video(
+            video_path,
+            annotation_path,
+            detector
+        )
 
+        if len(rows) == 0:
 
-print(
-    "[OK] Training samples:",
-    len(X_train)
-)
+            print(
+                "  -> No pose features"
+            )
 
-print(
-    "[OK] Testing samples:",
-    len(X_test)
-)
+            failed_videos += 1
 
+            continue
 
-# ============================================================
-# 6. TRAIN RANDOM FOREST
-# ============================================================
+        all_rows.extend(
+            rows
+        )
 
-print("\n[6/7] Training Random Forest classifier...")
+        successful_videos += 1
 
+        fall_count = sum(
+            row["label"] == 1
+            for row in rows
+        )
 
-model = RandomForestClassifier(
-    n_estimators=300,
-    max_depth=12,
-    min_samples_split=4,
-    min_samples_leaf=2,
-    class_weight="balanced",
-    random_state=42,
-    n_jobs=-1
-)
+        normal_count = sum(
+            row["label"] == 0
+            for row in rows
+        )
 
+        print(
+            "  -> Pose frames:",
+            len(rows)
+        )
 
-model.fit(
-    X_train,
-    y_train
-)
+        print(
+            "  -> FALL:",
+            fall_count
+        )
 
+        print(
+            "  -> NOT_FALL:",
+            normal_count
+        )
 
-print(
-    "[OK] Model training completed."
-)
+    detector.close()
 
+    # --------------------------------------------------------
+    # 5. Create training dataframe
+    # --------------------------------------------------------
 
-# ============================================================
-# EVALUATION
-# ============================================================
+    print()
+    print("=" * 70)
+    print("[6/7] PREPARING MACHINE LEARNING DATA")
+    print("=" * 70)
 
-predictions = model.predict(
-    X_test
-)
+    if len(all_rows) == 0:
 
+        raise RuntimeError(
+            "No training features were extracted."
+        )
 
-accuracy = accuracy_score(
-    y_test,
-    predictions
-)
-
-
-print()
-print("=" * 70)
-print("MODEL EVALUATION")
-print("=" * 70)
-
-
-print(
-    f"\nAccuracy: {accuracy * 100:.2f}%"
-)
-
-
-print(
-    "\nClassification Report:"
-)
-
-
-print(
-    classification_report(
-        y_test,
-        predictions,
-        target_names=[
-            "NOT_FALL",
-            "FALL"
-        ],
-        zero_division=0
+    df = pd.DataFrame(
+        all_rows
     )
-)
 
+    feature_columns = [
+        "aspect_ratio",
+        "tilt_angle",
+        "hip_y",
+        "torso_ratio",
+        "bbox_w",
+        "bbox_h",
+        "v_hip_y",
+        "v_tilt"
+    ]
 
-print(
-    "Confusion Matrix:"
-)
+    X = df[
+        feature_columns
+    ].astype(float)
 
+    y = df[
+        "label"
+    ].astype(int)
 
-print(
-    confusion_matrix(
+    groups = df[
+        "video"
+    ]
+
+    print()
+    print(
+        "Total feature rows:",
+        len(df)
+    )
+
+    print(
+        "NOT_FALL rows:",
+        int(
+            (y == 0).sum()
+        )
+    )
+
+    print(
+        "FALL rows:",
+        int(
+            (y == 1).sum()
+        )
+    )
+
+    # --------------------------------------------------------
+    # Save feature CSV
+    # --------------------------------------------------------
+
+    df.to_csv(
+        FEATURE_CSV,
+        index=False
+    )
+
+    print()
+    print(
+        "[OK] Training features saved:"
+    )
+
+    print(
+        FEATURE_CSV
+    )
+
+    # --------------------------------------------------------
+    # Train/test split by VIDEO
+    # --------------------------------------------------------
+
+    splitter = GroupShuffleSplit(
+        n_splits=1,
+        test_size=0.20,
+        random_state=42
+    )
+
+    train_indices, test_indices = next(
+        splitter.split(
+            X,
+            y,
+            groups
+        )
+    )
+
+    X_train = X.iloc[
+        train_indices
+    ]
+
+    X_test = X.iloc[
+        test_indices
+    ]
+
+    y_train = y.iloc[
+        train_indices
+    ]
+
+    y_test = y.iloc[
+        test_indices
+    ]
+
+    print()
+    print(
+        "Training rows:",
+        len(X_train)
+    )
+
+    print(
+        "Testing rows:",
+        len(X_test)
+    )
+
+    # --------------------------------------------------------
+    # Random Forest
+    # --------------------------------------------------------
+
+    print()
+    print(
+        "[*] Training Random Forest..."
+    )
+
+    model = RandomForestClassifier(
+        n_estimators=300,
+        max_depth=18,
+        min_samples_split=4,
+        min_samples_leaf=2,
+        class_weight="balanced",
+        random_state=42,
+        n_jobs=-1
+    )
+
+    model.fit(
+        X_train,
+        y_train
+    )
+
+    # --------------------------------------------------------
+    # Evaluate
+    # --------------------------------------------------------
+
+    predictions = model.predict(
+        X_test
+    )
+
+    accuracy = accuracy_score(
         y_test,
         predictions
     )
-)
+
+    print()
+    print(
+        "=" * 70
+    )
+
+    print(
+        "MODEL ACCURACY:",
+        f"{accuracy * 100:.2f}%"
+    )
+
+    print(
+        "=" * 70
+    )
+
+    print()
+    print(
+        "Classification report:"
+    )
+
+    print(
+        classification_report(
+            y_test,
+            predictions,
+            target_names=[
+                "NOT_FALL",
+                "FALL"
+            ],
+            zero_division=0
+        )
+    )
+
+    # --------------------------------------------------------
+    # Save model
+    # --------------------------------------------------------
+
+    print()
+    print(
+        "[*] Saving trained model..."
+    )
+
+    os.makedirs(
+        MODEL_DIR,
+        exist_ok=True
+    )
+
+    model_package = {
+
+        "model": model,
+
+        "feature_columns":
+            feature_columns,
+
+        "labels": {
+            0: "NOT_FALL",
+            1: "FALL"
+        },
+
+        "accuracy":
+            float(accuracy),
+
+        "mediapipe_features": [
+            "aspect_ratio",
+            "tilt_angle",
+            "hip_y",
+            "torso_ratio",
+            "bbox_w",
+            "bbox_h",
+            "v_hip_y",
+            "v_tilt"
+        ]
+    }
+
+    joblib.dump(
+        model_package,
+        MODEL_PATH
+    )
+
+    print()
+    print(
+        "=" * 70
+    )
+
+    print(
+        "SAFEFALL AI MODEL TRAINING COMPLETE"
+    )
+
+    print(
+        "=" * 70
+    )
+
+    print()
+    print(
+        "Successful videos:",
+        successful_videos
+    )
+
+    print(
+        "Failed videos:",
+        failed_videos
+    )
+
+    print(
+        "Training rows:",
+        len(X_train)
+    )
+
+    print(
+        "Testing rows:",
+        len(X_test)
+    )
+
+    print(
+        "Accuracy:",
+        f"{accuracy * 100:.2f}%"
+    )
+
+    print()
+    print(
+        "MODEL:"
+    )
+
+    print(
+        MODEL_PATH
+    )
+
+    print()
+    print(
+        "The trained model is ready for Streamlit."
+    )
+
+    print("=" * 70)
 
 
 # ============================================================
-# 7. SAVE MODEL
+# RUN
 # ============================================================
 
-print("\n[7/7] Saving trained model...")
+if __name__ == "__main__":
 
-
-model_package = {
-    "model": model,
-    "features": feature_names,
-    "labels": {
-        0: "NOT_FALL",
-        1: "FALL"
-    },
-    "accuracy": float(accuracy)
-}
-
-
-joblib.dump(
-    model_package,
-    MODEL_OUTPUT
-)
-
-
-print(
-    "[OK] Model saved successfully."
-)
-
-
-print()
-print(
-    "Model file:"
-)
-
-print(
-    MODEL_OUTPUT
-)
-
-
-# ============================================================
-# CLEANUP
-# ============================================================
-
-pose_landmarker.close()
-
-
-print()
-print("=" * 70)
-print("SafeFall AI - MODEL TRAINING COMPLETE")
-print("=" * 70)
-
-print()
-print("The trained model is ready.")
-
-print()
-print("Next step:")
-print("Upload the REAL safe_fall_model.pkl")
-print("to the GitHub model/ folder.")
-
-print("=" * 70)
+    main()
